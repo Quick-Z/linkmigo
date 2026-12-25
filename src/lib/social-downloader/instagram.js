@@ -32,6 +32,7 @@ import {
   pickText,
   normalizeTags,
 } from "./post-info";
+import { resolveRedirect } from "./shared";
 
 const SUPPORTED_KINDS = new Set(["p", "reel", "reels", "tv"]);
 const PROFILE_RESERVED_PATHS = new Set([
@@ -273,6 +274,22 @@ export function normalizeInstagramUrl(rawUrl) {
   }
 
   const pathParts = parsed.pathname.split("/").filter(Boolean);
+
+  if (pathParts.length >= 2 && pathParts[0].toLowerCase() === "share") {
+    const shareToken = pathParts[1];
+
+    if (!SHORTCODE_RE.test(shareToken)) {
+      throw new AppError(ErrorCode.UNSUPPORTED_URL, "链接中的 Instagram 分享 token 无效。", 400);
+    }
+
+    return {
+      canonical_url: `https://www.instagram.com/share/${shareToken}/`,
+      shortcode: shareToken,
+      kind: "share",
+      mode: "post",
+    };
+  }
+
   const profileHandle = extractInstagramProfileHandle(pathParts);
 
   if (profileHandle) {
@@ -298,7 +315,58 @@ export function isInstagramHost(host) {
   return INSTAGRAM_HOSTS.has(host);
 }
 
+export async function resolveInstagramShareLink(normalized, settings) {
+  if (normalized?.kind !== "share") {
+    return normalized;
+  }
+
+  let redirectedUrl = await resolveRedirect(
+    normalized.canonical_url,
+    settings,
+    instagramRequestHeaders(PUBLIC_PAGE_HEADERS, settings, { includeCookie: false }),
+  );
+
+  if (!redirectedUrl && instagramCookieHeader(settings)) {
+    redirectedUrl = await resolveRedirect(
+      normalized.canonical_url,
+      settings,
+      instagramRequestHeaders(PUBLIC_PAGE_HEADERS, settings),
+    );
+  }
+
+  if (!redirectedUrl) {
+    throw new AppError(
+      ErrorCode.NO_MEDIA_FOUND,
+      "Instagram 分享链接没有跳转到可解析的公开帖子。",
+      404,
+    );
+  }
+
+  let parsed;
+
+  try {
+    parsed = new URL(redirectedUrl);
+  } catch {
+    throw new AppError(ErrorCode.NO_MEDIA_FOUND, "Instagram 分享链接的跳转地址无效。", 404);
+  }
+
+  if (!isInstagramHost(parsed.hostname.toLowerCase())) {
+    throw new AppError(ErrorCode.NO_MEDIA_FOUND, "Instagram 分享链接没有跳转到 Instagram 内容页。", 404);
+  }
+
+  const [kind, shortcode] = extractKindAndShortcode(parsed.pathname.split("/").filter(Boolean));
+
+  normalized.canonical_url = `https://www.instagram.com/${kind}/${shortcode}/`;
+  normalized.shortcode = shortcode;
+  normalized.kind = kind;
+  normalized.mode = "post";
+
+  return normalized;
+}
+
 export async function resolveInstagramPost(normalized, settings) {
+  await resolveInstagramShareLink(normalized, settings);
+
   const attempts = [
     await collectInstagramPostSources(normalized, settings, { includeCookie: false }),
   ];
@@ -2212,6 +2280,7 @@ async function requestMobileMediaInfo(mediaId, settings, options = {}) {
 }
 
 export async function resolveInstagramComments(normalized, options = {}, settings = {}) {
+  await resolveInstagramShareLink(normalized, settings);
   await ensureInstagramNetwork(settings);
 
   const limit = normalizeInstagramCommentLimit(options.limit);
